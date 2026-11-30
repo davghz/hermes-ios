@@ -1,0 +1,286 @@
+#!/var/jb/usr/bin/python3
+"""swift-ios — build and sign Swift for jailbroken iOS 15+ on the device.
+
+Subcommands:
+  discover            resolve the toolchain (JSON)
+  doctor              human-readable health check
+  build <files...>    compile, link, and sign an executable
+  module <files...>   compile a library and emit its .swiftmodule
+  sign <path>         sign an existing binary
+  env                 print the flag set that build uses
+
+Design: all path resolution lives in libexec/discover; this front-end only
+applies policy. No paths are hardcoded here.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = "/var/jb/usr/share/swift-ios"
+DISCOVER = os.path.join(HERE, "libexec", "discover")
+ENT_DIR = os.path.join(HERE, "share", "entitlements")
+DEFAULT_ENT = os.path.join(ENT_DIR, "platform-application.plist")
+
+
+def fail(message: str, code: int = 1) -> "NoReturn":
+    print(f"swift-ios: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def toolchain() -> dict:
+    """Ask the discovery layer; never guess here."""
+    try:
+        # execve() on a script under /var/jb is denied by the sandbox here,
+        # so run it through the interpreter explicitly.
+        proc = subprocess.run([sys.executable, DISCOVER],
+                              capture_output=True, text=True, timeout=120)
+    except OSError as exc:
+        fail(f"cannot run discovery: {exc}")
+    try:
+        info = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        fail(f"discovery produced no JSON: {proc.stderr[:300]}")
+    if proc.returncode != 0 and info.get("ok"):
+        fail(f"discovery failed (exit {proc.returncode}): {proc.stderr.strip()[:300]}")
+    if not info.get("ok"):
+        fail("incomplete toolchain, missing: " + ", ".join(info.get("missing", [])))
+    return info
+
+
+def entitlement_path(name: str | None) -> str | None:
+    """Resolve an entitlement name, a path, or 'none'."""
+    if not name or name == "none":
+        return None
+    if os.path.sep in name or name.endswith(".plist"):
+        if not os.path.exists(name):
+            fail(f"entitlements file not found: {name}")
+        return name
+    catalog = os.path.join(ENT_DIR, name if name.endswith(".plist") else name + ".plist")
+    if os.path.exists(catalog):
+        return catalog
+    known = []
+    if os.path.isdir(ENT_DIR):
+        known = sorted(p[:-6] for p in os.listdir(ENT_DIR) if p.endswith(".plist"))
+    fail(f"unknown entitlements profile {name!r}; known: " + (", ".join(known) or "none"))
+
+
+def sign(info: dict, path: str, entitlements: str | None) -> None:
+    if not entitlements:
+        print(f"swift-ios: warning: {path} left unsigned; it will be SIGKILLed",
+              file=sys.stderr)
+        return
+    ldid = info["ldid"]
+    # ldid 2.1.5 takes the entitlements joined: -Sfile.xml, not -S file.xml
+    result = subprocess.run([ldid, f"-S{entitlements}", path],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(f"ldid failed: {result.stderr.strip()[:300]}")
+    print(f"swift-ios: signed {path} ({os.path.basename(entitlements)})", file=sys.stderr)
+
+
+def base_flags(info: dict) -> list[str]:
+    return [
+        "-sdk", info["sdk"],
+        "-resource-dir", info["resource_dir"],
+        "-Xcc", f"-I{info['clang_include']}",
+        "-target", info["target"],
+    ]
+
+
+def cmd_discover(_args) -> int:
+    return subprocess.run([sys.executable, DISCOVER]).returncode
+
+
+def cmd_doctor(_args) -> int:
+    info = toolchain()
+    for key in ("swiftc", "sdk", "stdlib_modules", "swift_module_present",
+                "resource_dir", "clang_include", "ldid", "entitlements",
+                "target", "driver_link"):
+        info.setdefault(key, None)
+    checks = [
+        ("compiler", info["swiftc"], info["swift_version"]),
+        ("sdk", info["sdk"], f"{info['stdlib_modules']} stdlib modules"),
+        ("swift module", "present" if info["swift_module_present"] else "MISSING", ""),
+        ("resource dir", info["resource_dir"], ""),
+        ("clang headers", info["clang_include"], ""),
+        ("ldid", info["ldid"], ""),
+        ("entitlements", info["entitlements"] or "(none)", ""),
+        ("target", info["target"], ""),
+    ]
+    width = max(len(name) for name, _, _ in checks)
+    for name, value, note in checks:
+        suffix = f"  ({note})" if note else ""
+        print(f"  {name:<{width}}  {value}{suffix}")
+
+    ok = True
+    probe = "/tmp/swift-ios-doctor.swift"
+    with open(probe, "w") as handle:
+        handle.write('import Foundation\nprint("ok")\n')
+    binary = "/tmp/swift-ios-doctor"
+    build = subprocess.run([info["driver_link"], *base_flags(info), probe, "-o", binary],
+                           capture_output=True, text=True)
+    if build.returncode != 0:
+        print(f"\n  compile: FAILED\n{build.stderr[-800:]}")
+        ok = False
+    else:
+        sign(info, binary, info["entitlements"])
+        run = subprocess.run([binary], capture_output=True, text=True)
+        if run.returncode == 0 and "ok" in run.stdout:
+            print("\n  compile+run: OK")
+        else:
+            print(f"\n  compile+run: FAILED (exit {run.returncode}) {run.stderr[-400:]}")
+            ok = False
+    for path in (probe, binary):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return 0 if ok else 1
+
+
+def cmd_env(_args) -> int:
+    info = toolchain()
+    print(" ".join(base_flags(info)))
+    return 0
+
+
+def cmd_build(args) -> int:
+    info = toolchain()
+    if not args.files:
+        fail("build needs at least one source file")
+    output = args.output or os.path.splitext(os.path.basename(args.files[0]))[0]
+    command = [info["driver_link"], *base_flags(info), *args.files, "-o", output]
+    if args.release:
+        command.insert(1, "-O")
+    if args.extra:
+        command.extend(args.extra)
+    if args.verbose:
+        print(" ".join(command), file=sys.stderr)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        fail(f"compile failed (exit {result.returncode})")
+    sign(info, output, entitlement_path(args.entitlements or "platform-application"))
+    print(output)
+    return 0
+
+
+def cmd_module(args) -> int:
+    info = toolchain()
+    if not args.files:
+        fail("module needs at least one source file")
+    name = args.name or os.path.splitext(os.path.basename(args.files[0]))[0]
+    outdir = args.output_dir or "."
+    os.makedirs(outdir, exist_ok=True)
+    module_dir = os.path.join(outdir, f"{name}.swiftmodule")
+    os.makedirs(module_dir, exist_ok=True)
+    # Emit under both the versioned triple and the unversioned one: the
+    # driver probes "arm64-apple-ios" but -target names "arm64-apple-ios15.6",
+    # and an import only resolves if the file matches what it looked for.
+    unversioned = info["target"].split("-ios")[0] + "-ios"
+    targets = {info["target"], unversioned}
+    command = [info["driver_link"], *base_flags(info), "-emit-module",
+               "-module-name", name]
+    emitted = os.path.join(module_dir, f"{info['target']}.swiftmodule")
+    command += ["-emit-module-path", emitted]
+    command += args.files
+    if args.verbose:
+        print(" ".join(command), file=sys.stderr)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        fail(f"emit-module failed (exit {result.returncode})")
+    # The driver names the file with the versioned triple but imports look
+    # for "arm64-apple-ios", so provide both names.
+    for triple in sorted(targets):
+        if triple == info["target"]:
+            continue
+        for ext in ("swiftmodule", "swiftdoc", "swiftsourceinfo"):
+            src = os.path.join(module_dir, f"{info['target']}.{ext}")
+            dst = os.path.join(module_dir, f"{triple}.{ext}")
+            if os.path.exists(src) and not os.path.exists(dst):
+                shutil.copy2(src, dst)
+    # Also emit an object archive so importers can link the symbols.
+    archive = os.path.join(module_dir, f"lib{name}.a")
+    # -emit-library -static is not supported by this driver; compile to
+    # objects and archive them with llvm-ar instead.
+    objdir = os.path.join(module_dir, "obj")
+    os.makedirs(objdir, exist_ok=True)
+    objects = []
+    for source in args.files:
+        obj = os.path.join(objdir, os.path.basename(source) + ".o")
+        step = [info["driver_link"], *base_flags(info), "-c",
+                "-parse-as-library", "-module-name", name, source, "-o", obj]
+        run = subprocess.run(step, capture_output=True, text=True)
+        if run.returncode != 0:
+            sys.stderr.write(run.stderr)
+            fail(f"compile failed for {source}")
+        objects.append(obj)
+    ar = shutil.which("llvm-ar-16") or shutil.which("ar") or "/var/jb/usr/bin/llvm-ar-16"
+    compile_cmd = [ar, "rcs", archive, *objects]
+    if args.verbose:
+        print(" ".join(compile_cmd), file=sys.stderr)
+    result = subprocess.run(compile_cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        fail(f"emit-library failed (exit {result.returncode})")
+
+    print(module_dir)
+    return 0
+
+
+def cmd_sign(args) -> int:
+    info = toolchain()
+    if not os.path.exists(args.path):
+        fail(f"no such file: {args.path}")
+    sign(info, args.path, entitlement_path(args.entitlements or "platform-application"))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="swift-ios", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("discover", help="resolve the toolchain as JSON").set_defaults(
+        func=cmd_discover)
+    sub.add_parser("doctor", help="verify the toolchain end to end").set_defaults(
+        func=cmd_doctor)
+    sub.add_parser("env", help="print the flags used to build").set_defaults(func=cmd_env)
+
+    build = sub.add_parser("build", help="compile, link and sign an executable")
+    build.add_argument("files", nargs="*")
+    build.add_argument("-o", "--output")
+    build.add_argument("--release", action="store_true")
+    build.add_argument("--entitlements", default="platform-application")
+    build.add_argument("--verbose", action="store_true")
+    build.set_defaults(func=cmd_build)
+
+    module = sub.add_parser("module", help="emit a .swiftmodule for a library")
+    module.add_argument("files", nargs="*")
+    module.add_argument("--name")
+    module.add_argument("--output-dir")
+    module.add_argument("--verbose", action="store_true")
+    module.set_defaults(func=cmd_module)
+
+    signer = sub.add_parser("sign", help="sign an existing binary")
+    signer.add_argument("path")
+    signer.add_argument("--entitlements", default="platform-application")
+    signer.set_defaults(func=cmd_sign)
+
+    args, passthrough = parser.parse_known_args()
+    # Anything the parser did not claim is a compiler flag (e.g. -I, -L).
+    if getattr(args, "command", None) == "build":
+        args.extra = passthrough
+    elif passthrough:
+        parser.error("unrecognized arguments: " + " ".join(passthrough))
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

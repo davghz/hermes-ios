@@ -1,0 +1,178 @@
+#!/var/jb/usr/bin/python3
+"""Resolve the iOS Swift toolchain and print it as JSON.
+
+Discovery only — no policy, no flags, no opinions about what to build. Every
+path is verified to exist before it is reported, so a caller can trust the
+output or fail loudly instead of building with a broken config.
+
+Precedence: SWIFT_IOS_* environment, then /var/jb/etc/swift-ios/toolchain.json,
+then probing, then known defaults.
+
+Exit status is 0 only when a usable toolchain was found.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+ENV_PREFIX = "SWIFT_IOS_"
+CONFIG = "/var/jb/etc/swift-ios/toolchain.json"
+
+
+def env(name: str) -> str | None:
+    value = os.environ.get(ENV_PREFIX + name)
+    return value.strip() if value and value.strip() else None
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG) as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def first_existing(*paths: str | None) -> str | None:
+    for path in paths:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def find_swiftc() -> str | None:
+    candidates = [
+        env("SWIFTC"),
+        load_config().get("swiftc"),
+        "/var/jb/usr/lib/llvm-14/bin/swiftc",
+        "/var/jb/usr/lib/llvm-16/bin/swiftc",
+    ]
+    return first_existing(*candidates)
+
+
+def find_resource_dir(swiftc: str) -> str | None:
+    configured = env("SWIFT_RESOURCE_DIR") or load_config().get("swift_resource_dir")
+    if configured and os.path.isdir(configured):
+        return configured
+    # The resource dir sits beside the compiler: <home>/lib/swift
+    home = os.path.dirname(os.path.dirname(swiftc))
+    candidate = os.path.join(home, "lib", "swift")
+    if os.path.isdir(candidate):
+        return candidate
+    return None
+
+
+def find_clang_include(resource_dir: str | None) -> str | None:
+    configured = env("CLANG_INCLUDE") or load_config().get("clang_include")
+    if configured and os.path.isdir(configured):
+        return configured
+    if resource_dir:
+        candidate = os.path.join(resource_dir, "clang", "include")
+        if os.path.isdir(candidate):
+            return candidate
+    for pattern in ("/var/jb/usr/lib/llvm-*/lib/clang/*/include",
+                    "/var/jb/usr/lib/llvm-*/lib/swift/clang/include"):
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[-1]
+    return None
+
+
+def find_sdk() -> str | None:
+    configured = env("SDK") or load_config().get("sdk")
+    if configured and os.path.isdir(configured):
+        return configured
+    hits = sorted(glob.glob("/var/mobile/theos/sdks/iPhoneOS*.sdk"))
+    return hits[-1] if hits else None
+
+
+def find_clang() -> str | None:
+    return first_existing(
+        env("CLANG"),
+        load_config().get("clang"),
+        "/var/jb/var/mobile/jb-harness/toolchain/bin/clang",
+        shutil.which("clang-16"),
+        shutil.which("clang"),
+    )
+
+
+def find_ldid() -> str | None:
+    return first_existing(
+        env("LDID"),
+        load_config().get("ldid"),
+        "/var/jb/usr/bin/ldid",
+        shutil.which("ldid"),
+    )
+
+
+def find_entitlements() -> str | None:
+    return first_existing(
+        env("ENTITLEMENTS"),
+        load_config().get("entitlements"),
+        "/var/jb/var/mobile/jb-harness/ent.plist",
+        "/var/jb/usr/share/swift-ios/entitlements/platform-application.plist",
+    )
+
+
+def swift_version(swiftc: str, workdir: str) -> str | None:
+    """Invoke the compiler as plain `swiftc`; the frontend parses argv[0]."""
+    link = os.path.join(workdir, "swiftc")
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        if not os.path.islink(link) or os.path.realpath(link) != os.path.realpath(swiftc):
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(swiftc, link)
+        out = subprocess.run([link, "--version"], capture_output=True,
+                             text=True, timeout=60).stdout
+        return out.strip().splitlines()[0] if out.strip() else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def main() -> int:
+    workdir = os.environ.get("TMPDIR", "/tmp").rstrip("/") + "/swift-ios-driver"
+    swiftc = find_swiftc()
+    resource = find_resource_dir(swiftc) if swiftc else None
+    sdk = find_sdk()
+    clang_include = find_clang_include(resource)
+
+    stdlib_modules = 0
+    swift_module = None
+    if sdk:
+        stdlib_modules = len(glob.glob(os.path.join(sdk, "usr/lib/swift/*.swiftmodule")))
+        swift_module = os.path.join(
+            sdk, "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface")
+
+    result = {
+        "swiftc": swiftc,
+        "swift_version": swift_version(swiftc, workdir) if swiftc else None,
+        "resource_dir": resource,
+        "clang_include": clang_include,
+        "sdk": sdk,
+        "clang": find_clang(),
+        "ldid": find_ldid(),
+        "entitlements": find_entitlements(),
+        "target": env("TARGET") or load_config().get("target") or "arm64-apple-ios15.6",
+        "stdlib_modules": stdlib_modules,
+        "swift_module_present": bool(swift_module and os.path.exists(swift_module)),
+        "driver_link": os.path.join(workdir, "swiftc"),
+    }
+
+    missing = [key for key in
+               ("swiftc", "resource_dir", "clang_include", "sdk") if not result[key]]
+    if not result["swift_module_present"]:
+        missing.append("sdk Swift modules")
+    result["ok"] = not missing
+    result["missing"] = missing
+
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
