@@ -43,6 +43,45 @@ def first_existing(*paths: str | None) -> str | None:
     return None
 
 
+OS_VERSION = "/System/Library/CoreServices/SystemVersion.plist"
+
+
+def host_ios_version() -> tuple[int, ...] | None:
+    """Read the real OS version; platform.mac_ver() is unreliable here."""
+    try:
+        import plistlib
+        with open(OS_VERSION, "rb") as handle:
+            data = plistlib.load(handle)
+        raw = data.get("ProductVersion", "")
+        return tuple(int(part) for part in raw.split(".") if part.isdigit())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+
+
+def default_target() -> str:
+    """Default to the SDK for headers but the HOST for the deployment minimum.
+
+    A binary built with a newer SDK but deployed at the host's iOS version is
+    the only combination that both compiles and runs: linking against a 16.5
+    SDK while targeting 16.5 directly produces a binary whose Foundation
+    symbols do not exist on an iOS 15.6 device.
+    """
+    host = host_ios_version()
+    minimum = ".".join(str(part) for part in (host or (15, 6))[:2])
+    return f"arm64-apple-ios{minimum}"
+
+
+def sdk_version(sdk: str) -> str | None:
+    try:
+        import plistlib
+        path = os.path.join(sdk, "SDKSettings.plist")
+        with open(path, "rb") as handle:
+            data = plistlib.load(handle)
+        return str(data.get("Version") or data.get("CanonicalName") or "")
+    except (OSError, plistlib.InvalidFileException):
+        return None
+
+
 def find_swiftc() -> str | None:
     candidates = [
         env("SWIFTC"),
@@ -143,7 +182,12 @@ def main() -> int:
     stdlib_modules = 0
     swift_module = None
     if sdk:
-        stdlib_modules = len(glob.glob(os.path.join(sdk, "usr/lib/swift/*.swiftmodule")))
+        # .swiftmodule is a directory in newer SDKs and a file in older ones,
+        # so count entries rather than files.
+        swift_dir = os.path.join(sdk, "usr/lib/swift")
+        if os.path.isdir(swift_dir):
+            stdlib_modules = len([n for n in os.listdir(swift_dir)
+                                  if n.endswith(".swiftmodule")])
         swift_module = os.path.join(
             sdk, "usr/lib/swift/Swift.swiftmodule/arm64-apple-ios.swiftinterface")
 
@@ -156,11 +200,21 @@ def main() -> int:
         "clang": find_clang(),
         "ldid": find_ldid(),
         "entitlements": find_entitlements(),
-        "target": env("TARGET") or load_config().get("target") or "arm64-apple-ios15.6",
+        "target": env("TARGET") or load_config().get("target") or default_target(),
         "stdlib_modules": stdlib_modules,
         "swift_module_present": bool(swift_module and os.path.exists(swift_module)),
         "driver_link": os.path.join(workdir, "swiftc"),
+        "host_ios": ".".join(str(p) for p in (host_ios_version() or ())),
+        "sdk_version": sdk_version(sdk) if sdk else None,
     }
+
+    host = host_ios_version()
+    min_ios = tuple(int(p) for p in result["target"].rsplit("-ios", 1)[-1].split(".")
+                    if p.isdigit()) if "-ios" in result["target"] else ()
+    if host and min_ios and min_ios > host:
+        result.setdefault("warnings", []).append(
+            f"deployment target {result['target']} exceeds host iOS "
+            f"{result['host_ios']}; the binary will link but may fail at load")
 
     missing = [key for key in
                ("swiftc", "resource_dir", "clang_include", "sdk") if not result[key]]
