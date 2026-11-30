@@ -149,6 +149,9 @@ SRC_DIR=$(ls -d "$BUILD_DIR"/hermes_agent-* | grep -v '\.tar\.gz$' | head -1)
 step "Re-applying native fixes after hermes-agent install"
 "$PY" "$SCRIPTS/fix_native.py" "$SP" --rename-ext "$EXT_SUFFIX"
 
+step "Fixing TUI rendering for narrow mobile terminals"
+"$PY" "$SCRIPTS/fix_tui_width.py" --site-packages "$SP"
+
 fi  # REPAIR_ONLY
 
 # --------------------------------------------------------------------------
@@ -157,6 +160,9 @@ fi  # REPAIR_ONLY
 step "Patching native modules for iOS"
 [ -d "$SP" ] || die "no site-packages at $SP — run without --repair first"
 "$PY" "$SCRIPTS/fix_native.py" "$SP" --rename-ext "$EXT_SUFFIX"
+
+step "Fixing TUI rendering for narrow mobile terminals"
+"$PY" "$SCRIPTS/fix_tui_width.py" --site-packages "$SP"
 
 # --------------------------------------------------------------------------
 step "Verifying"

@@ -220,8 +220,33 @@ Replace `/var/jb` with `/` (`HERMES_HOME=/var/mobile/hermes`). The mmap rule is
 about the sandbox, and rootful setups usually allow `$HOME`; keeping one layout
 is simpler, so the scripts still work.
 
-## Known limitations
+### 5. The TUI renders for 80 columns inside a ~50-column phone screen
 
+This one is not a packaging problem and does not fail loudly — it just looks
+broken.
+
+Before a prompt_toolkit `Application` is running, `get_app()` returns a
+**`DummyApplication`** whose output is hardcoded to `80x24`. Hermes asked it
+for the terminal width and believed the answer. On a 393pt-wide iPhone
+(~50 visible columns) that meant:
+
+| Symptom | Cause |
+| --- | --- |
+| Section rules run past the right edge | rule drawn for 80 cols |
+| Prose wraps mid-word at ~44 chars | Rich given width 80, wrapped by the real 50 |
+| Prompt repeats itself (`❯ ❯ ❯`) | input area sized for 80, redrawn in 50 |
+
+`os.get_terminal_size()` returns the truth (`48`, `57`, …) and `0` when the pty
+has not been resized yet, so `scripts/fix_tui_width.py` makes Hermes distrust
+`DummyApplication`, prefer the kernel, and fall back to a 50-column assumption
+rather than 80. It patches three places — `_get_tui_terminal_width`,
+`ChatConsole.print` (Rich width), and the banner's logo threshold — and is
+idempotent, so re-running after an upgrade is safe.
+
+Verified with a real terminal emulator (`pyte`) at 41, 44, 46, 48, 50 and 57
+columns: zero rows overflow at any width.
+
+## Known limitations
 - **A11 and older** need the instruction patch (automatic).
 - **Browser tools** need Chromium; **computer-use** needs cua-driver. Neither
   ships for iOS. Core agent, terminal, file, and web tools are unaffected.

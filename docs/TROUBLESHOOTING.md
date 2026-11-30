@@ -176,6 +176,47 @@ custom_providers:
 
 ---
 
+## UI renders for 80 columns in a ~50-column phone screen
+
+Symptoms, cosmetic but unusable on a phone:
+
+```
+|──────────────────────────────────────────────────────   (rule runs past the edge)
+|toolsets: browser, clarify, code_execution,              (wraps mid-word at ~44)
+|> > >                                                    (prompt repeats itself)
+```
+
+**Cause.** Before a prompt_toolkit `Application` is running, `get_app()`
+returns a `DummyApplication` whose output is hardcoded to `80x24`. Hermes used
+that as the terminal width, but the real viewport is ~50 columns.
+
+**Diagnose** (inside a narrow pty):
+
+```bash
+python -c "import os; print(os.get_terminal_size())"     # the truth: 48, 57, ...
+python -c "
+from prompt_toolkit.application import get_app
+print(get_app().output.get_size())"                      # the lie: 80x24
+```
+
+**Fix.**
+
+```bash
+"$HERMES_HOME/venv/bin/python" scripts/fix_tui_width.py \
+    --site-packages "$HERMES_HOME/venv/lib/python3.15/site-packages"
+```
+
+Restart Hermes. Idempotent; prints `already patched` on re-run. It patches
+`_get_tui_terminal_width`, `ChatConsole.print` (the Rich width) and the banner
+logo threshold.
+
+**Verify** with a real terminal emulator, not by stripping ANSI — stripping
+destroys prompt_toolkit's cursor addressing and invents wrapping that the
+terminal never shows. `scripts/screen_probe.py N 40` uses `pyte` and reports
+overflow rows directly.
+
+---
+
 ## `No module named 'aiohttp._http_parser'` (silent accelerator loss)
 
 ```
