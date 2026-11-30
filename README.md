@@ -64,6 +64,15 @@ pip still refuses to *install* them, because the running interpreter's tag list
 `scripts/install_wheel.py` extracts the wheel directly instead, and renames
 `*.cpython-315-darwin.so` to `*.cpython-315-arm64-iphoneos.so`.
 
+That rename is not cosmetic. CPython only loads the suffixes in
+`importlib.machinery.EXTENSION_SUFFIXES`, so a module left as `-darwin.so` is
+invisible to the importer. For packages with a **pure-Python fallback**
+(`aiohttp`, `yarl`, `multidict`, `propcache`, `charset_normalizer`) the import
+still succeeds — silently slower, with no error. `fix_native.py --rename-ext`
+therefore sweeps the whole site-packages tree on every run, and `smoke.sh`
+asserts that the accelerators actually load rather than trusting the import of
+the parent package.
+
 ### 3. The Rust wheels use ARMv8.3+ instructions the A11 cannot execute
 
 This is the failure that takes the longest to diagnose, because the symptom is

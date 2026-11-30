@@ -40,6 +40,42 @@ for mod in pydantic_core jiter psutil yaml markupsafe; do
     fi
 done
 
+# Accelerators are optional at the Python level: a missing one means the
+# package silently falls back to pure Python. Check they are actually loadable,
+# since a wrong extension suffix hides them without any error.
+head_ "C accelerators (silently optional — must load)"
+export SP
+"$PY" - <<'PYEOF'
+import importlib
+import sys
+
+optional = [
+    "aiohttp._http_parser",
+    "aiohttp._http_writer",
+    "aiohttp._websocket.mask",
+    "aiohttp._websocket.reader_c",
+    "yarl._quoting_c",
+    "multidict._multidict",
+    "propcache._helpers_c",
+    "charset_normalizer.md",
+]
+broken = []
+for name in optional:
+    try:
+        importlib.import_module(name)
+    except ImportError as exc:
+        if "No module named" in str(exc):
+            continue  # package not installed; nothing to accelerate
+        broken.append((name, str(exc)))
+    except Exception as exc:  # noqa: BLE001
+        broken.append((name, f"{type(exc).__name__}: {exc}"))
+for name, err in broken:
+    print(f"  FAIL {name}: {err[:100]}")
+print(f"  {len(optional) - len(broken)}/{len(optional)} accelerator(s) usable")
+sys.exit(1 if broken else 0)
+PYEOF
+if [ $? -eq 0 ]; then ok "accelerators"; else bad "accelerators"; fi
+
 head_ "Mach-O platform tags"
 export SP
 python_ok=$("$PY" - <<'PYEOF'

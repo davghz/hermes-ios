@@ -176,6 +176,40 @@ custom_providers:
 
 ---
 
+## `No module named 'aiohttp._http_parser'` (silent accelerator loss)
+
+```
+>>> import aiohttp._http_parser as m
+ModuleNotFoundError: No module named 'aiohttp._http_parser'.
+  Although a module with this name was found for a different Python version
+  (_http_parser.cpython-315-darwin.so).
+```
+
+**Cause.** CPython resolves extension modules only by the suffixes in
+`importlib.machinery.EXTENSION_SUFFIXES`. On this build that list is
+`.cpython-315-arm64-iphoneos.so`, `.abi3-arm64-iphoneos.so`, `.abi3.so`, …
+A file named `*.cpython-315-darwin.so` is **not** in it, so it is never loaded.
+
+The trap is that this fails *silently* for packages with a pure-Python
+fallback (`aiohttp`, `yarl`, `multidict`, `propcache`, `charset_normalizer`).
+`import aiohttp` succeeds and simply runs slower; only importing the
+submodule explicitly reveals it.
+
+**Fix.** Rename every extension to the iOS suffix — `fix_native.py` does this
+across the whole tree:
+
+```bash
+"$HERMES_HOME/venv/bin/python" scripts/fix_native.py \
+    "$HERMES_HOME/venv/lib/python3.15/site-packages" \
+    --rename-ext .cpython-315-arm64-iphoneos.so
+```
+
+`install.sh` passes `--rename-ext` on every fixer invocation, and
+`scripts/smoke.sh` has a "C accelerators" check that imports the submodules
+directly instead of trusting the parent package import.
+
+---
+
 ## `ModuleNotFoundError: No module named 'wcwidth'` (or `tqdm`, `urllib3`)
 
 **Cause.** Hermes is installed with `--no-deps` (necessary here, since pip

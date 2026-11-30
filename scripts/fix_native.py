@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -260,6 +261,36 @@ def thin_fat(path: str) -> bool:
     return True
 
 
+EXT_RE = re.compile(r"^(?P<stem>.+)\.cpython-\d+-darwin\.so$")
+
+
+def rename_ext(root: str, suffix: str, verbose: bool = False) -> int:
+    """Rename ``*.cpython-3XX-darwin.so`` to the iOS extension suffix.
+
+    CPython only loads suffixes listed in ``importlib.machinery.EXTENSION_SUFFIXES``
+    (here ``.cpython-315-arm64-iphoneos.so`` plus ``.abi3.so``). A
+    ``-darwin.so`` file is invisible to the importer, so a package with an
+    optional C accelerator silently falls back to pure Python. Renaming makes
+    the accelerator load.
+    """
+    renamed = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            match = EXT_RE.match(name)
+            if not match:
+                continue
+            src = os.path.join(dirpath, name)
+            dst = os.path.join(dirpath, f"{match.group('stem')}{suffix}")
+            if os.path.exists(dst):
+                os.remove(src)
+            else:
+                os.replace(src, dst)
+            renamed += 1
+            if verbose:
+                print(f"  renamed {os.path.relpath(src, root)}")
+    return renamed
+
+
 def iter_so_files(root: str):
     for dirpath, _dirnames, filenames in os.walk(root):
         for name in filenames:
@@ -272,12 +303,25 @@ def main() -> int:
     parser.add_argument("paths", nargs="+", help="files or directories to process")
     parser.add_argument("--force", action="store_true",
                         help="patch ARMv8.3 instructions even if the CPU supports them")
+    parser.add_argument("--rename-ext", metavar="SUFFIX", default=None,
+                        help="rename *.cpython-3XX-darwin.so to SUFFIX "
+                             "(e.g. .cpython-315-arm64-iphoneos.so) for directories")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
     patch_cpu = args.force or not cpu_has_rcpc()
     if not patch_cpu:
         print("CPU supports RCpc (A12+); leaving atomics as built.")
+
+    # Rename before collecting targets: new names still end in .so, but doing
+    # it first keeps the reported paths consistent.
+    renamed_total = 0
+    for path in args.paths:
+        if args.rename_ext and os.path.isdir(path):
+            count = rename_ext(path, args.rename_ext, verbose=args.verbose)
+            renamed_total += count
+    if renamed_total:
+        print(f"Renamed {renamed_total} extension module(s) to {args.rename_ext}")
 
     totals = [0, 0, 0]
     targets: list[str] = []
