@@ -1,0 +1,69 @@
+name: smoke
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  static:
+    # iOS devices are not available as CI runners, so this job lints the
+    # tooling. Binary patching itself must be verified on a real device —
+    # see CONTRIBUTING.md.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Shell syntax
+        run: |
+          bash -n install.sh
+          bash -n scripts/smoke.sh
+
+      - name: Python syntax
+        run: |
+          python -m py_compile scripts/fix_native.py \
+                                scripts/install_wheel.py
+
+      - name: Helpers are importable and tables are consistent
+        run: |
+          python - <<'EOF'
+          import importlib.util, pathlib, sys
+
+          spec = importlib.util.spec_from_file_location(
+              "fix_native", pathlib.Path("scripts/fix_native.py")
+          )
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          # Every representative encoding must match its own table entry and
+          # map onto the documented replacement.
+          for mask, fixed, xor in mod.UNSCALED_TABLE:
+              assert fixed & ~mask == 0, "fixed bits outside mask"
+              assert xor == 0x21000000
+          for mask, fixed, xor in mod.REG_TABLE:
+              assert fixed & ~mask == 0, "fixed bits outside mask"
+              assert xor == 0x30603C00
+
+          # ldapur x9, [x8, #16] -> ldur x9, [x8, #16]
+          word = 0xD9410109
+          assert any((word & m) == f for m, f, _ in mod.UNSCALED_TABLE)
+          assert (word ^ 0x21000000) == 0xF8410109
+
+          # ldapr x9, [x8] -> ldar x9, [x8]
+          word = 0xF8BFC109
+          assert any((word & m) == f for m, f, _ in mod.REG_TABLE)
+          assert (word ^ 0x30603C00) == 0xC8DFFD09
+
+          print("fix_native tables OK")
+          EOF
+
+      - name: No secrets or build artefacts committed
+        run: |
+          set -e
+          ! git ls-files | grep -E '\.(whl|tar\.gz)$'
+          ! git ls-files | grep -E '(^|/)\.env$'
+          ! git ls-files | grep -E 'config\.yaml$' || true

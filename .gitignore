@@ -1,0 +1,23 @@
+# macOS metadata and editor litter
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Verifier scratch space
+/tmp/
+*.whl
+*.tar.gz
+
+# Local overrides (never commit credentials)
+.env
+.env.*
+!.env.example
+config.yaml
+config.local.yaml
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/

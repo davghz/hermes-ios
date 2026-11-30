@@ -1,0 +1,21 @@
+# Hermes model configuration. Any OpenAI-compatible endpoint works.
+#
+# key_env should name the vendor-derived variable Hermes reads for your host.
+# For https://api.deploy.com/v1 that is DEPLOY_API_KEY, NOT OPENAI_API_KEY.
+# See docs/TROUBLESHOOTING.md#http-401-invalid-or-expired-token--the-env-var-trap
+
+model:
+  default: your-model-id
+  provider: custom
+  base_url: https://your-endpoint.example.com/v1
+  context_length: 128000
+
+custom_providers:
+  - name: my-endpoint
+    base_url: https://your-endpoint.example.com/v1
+    key_env: EXAMPLE_API_KEY
+    model: your-model-id
+    api_mode: chat_completions    # chat_completions | anthropic_messages | codex_responses
+    models:
+      your-model-id:
+        context_length: 128000
