@@ -33,6 +33,7 @@ if pid == 0:
     os.environ.update({
         "TERM": "xterm-256color",
         "HOME": "/var/mobile",
+        "HERMES_HOME": os.environ.get("HERMES_HOME", "/var/jb/var/mobile/hermes"),
         "PATH": "/var/mobile/.local/bin:/var/jb/usr/bin",
     })
     os.execvpe(
